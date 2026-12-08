@@ -452,14 +452,16 @@ function getQuoteAtPosition(pos) {
 
 // ─── STATE ───────────────────────────────────────────────────────────────────
 let currentIndex = 0;
-let isLoading = false;
+let activeRenderId = 0;
+let activeMemoController = null;
 
 // ─── OPENROUTER API (proxied via /api/memo) ─────────────────────────────────────────
-async function generateMemo(quote) {
+async function generateMemo(quote, signal) {
   const response = await fetch('/api/memo', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ quote }),
+    signal,
   });
 
   if (!response.ok) {
@@ -490,13 +492,19 @@ function renderMemo(memo) {
 }
 
 async function showQuote(quote, pos) {
+  const renderId = ++activeRenderId;
+  if (activeMemoController) {
+    activeMemoController.abort();
+    activeMemoController = null;
+  }
+
   const card = document.getElementById('quoteCard');
-  const btn = document.getElementById('nextBtn');
   const memoContent = document.getElementById('memoContent');
   const memoLoading = document.getElementById('memoLoading');
 
   card.classList.remove('visible');
   await new Promise(r => setTimeout(r, 300));
+  if (renderId !== activeRenderId) return;
 
   document.getElementById('quoteText').textContent = quote.text;
   document.getElementById('quoteAuthor').textContent = quote.author;
@@ -515,24 +523,27 @@ async function showQuote(quote, pos) {
   try { cached = JSON.parse(localStorage.getItem(cacheKey)); } catch(e) {}
   if (cached) {
     await new Promise(r => setTimeout(r, 200));
+    if (renderId !== activeRenderId) return;
     renderMemo(cached);
-    btn.disabled = false;
-    isLoading = false;
     return;
   }
 
+  const controller = new AbortController();
+  activeMemoController = controller;
+
   try {
-    const memo = await generateMemo(quote);
+    const memo = await generateMemo(quote, controller.signal);
     try { localStorage.setItem(cacheKey, JSON.stringify(memo)); } catch(e) {}
+    if (renderId !== activeRenderId) return;
     renderMemo(memo);
   } catch(err) {
+    if (err.name === 'AbortError' || renderId !== activeRenderId) return;
     memoLoading.style.display = 'none';
     memoContent.innerHTML = `<div class="error-text">${err.message.includes('No API key') ? 'Add your OpenRouter key to enable memos.' : `API error: ${err.message}`}</div>`;
     memoContent.classList.add('visible');
+  } finally {
+    if (activeMemoController === controller) activeMemoController = null;
   }
-
-  btn.disabled = false;
-  isLoading = false;
 }
 
 // ─── INIT ─────────────────────────────────────────────────────────────────────
@@ -559,8 +570,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('nextBtn').addEventListener('click', () => advance(1));
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowRight' && !isLoading) advance(1);
-    if (e.key === 'ArrowLeft' && !isLoading) advance(-1);
+    if (e.key === 'ArrowRight') advance(1);
+    if (e.key === 'ArrowLeft') advance(-1);
   });
 
   // ─── SWIPE ───────────────────────────────────────────────────────────────────
@@ -585,7 +596,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   }, { passive: true });
 
   document.addEventListener('touchend', (e) => {
-    if (touchStartX === null || isLoading) {
+    if (touchStartX === null) {
       touchStartX = touchStartY = touchLastY = null; pullBeyondBottom = 0; return;
     }
     const t = e.changedTouches[0];
@@ -606,11 +617,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 function advance(dir) {
-  if (isLoading) return;
   const next = currentIndex + dir;
   if (next < 0) return;
-  isLoading = true;
-  document.getElementById('nextBtn').disabled = true;
   currentIndex = next;
   try { localStorage.setItem('tl_pos', currentIndex); } catch(e) {}
   showQuote(getQuoteAtPosition(currentIndex), currentIndex);

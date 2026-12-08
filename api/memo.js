@@ -1,40 +1,47 @@
 const MODELS_URL = 'https://openrouter.ai/api/v1/models';
 const CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const MODEL_CACHE_MS = 60 * 60 * 1000;
+const MODELS_TIMEOUT_MS = 4000;
+const REQUEST_TIMEOUT_MS = 8000;
 const MAX_ATTEMPTS = 5;
 
-// Used only if the live model list can't be fetched.
-const FALLBACK_MODELS = ['openrouter/free'];
+const ROUTER_MODEL = 'openrouter/free';
 
 let modelCache = { ids: [], fetchedAt: 0 };
 
-// Ask OpenRouter which models are currently free, newest first, so models
-// that stop being free drop out and new free ones are picked up automatically.
+// Ask OpenRouter which text models are currently free, newest first, filtering
+// out aliases, non-text/audio models, and tool-only models. Always prepend
+// openrouter/free so OpenRouter's own router can pick a healthy free endpoint.
 async function getFreeModels() {
   if (modelCache.ids.length && Date.now() - modelCache.fetchedAt < MODEL_CACHE_MS) {
     return modelCache.ids;
   }
   try {
-    const res = await fetch(MODELS_URL);
+    const res = await fetch(MODELS_URL, { signal: AbortSignal.timeout(MODELS_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`models ${res.status}`);
     const { data } = await res.json();
     const ids = data
       .filter((m) =>
+        m.id.endsWith(':free') &&
+        !m.id.startsWith('~') &&
         Number(m.pricing?.prompt) === 0 &&
         Number(m.pricing?.completion) === 0 &&
         (m.context_length || 0) >= 8000 &&
-        m.architecture?.output_modalities?.includes('text') &&
-        !/(embed|guard|moderation)/i.test(m.id))
+        m.architecture?.output_modalities?.length === 1 &&
+        m.architecture.output_modalities[0] === 'text' &&
+        m.supported_parameters?.includes('max_tokens') &&
+        !/(embed|guard|moderation|toolcall)/i.test(m.id))
       .sort((a, b) => (b.created || 0) - (a.created || 0))
       .map((m) => m.id);
     if (ids.length) {
-      modelCache = { ids, fetchedAt: Date.now() };
-      return ids;
+      const combined = [ROUTER_MODEL, ...ids];
+      modelCache = { ids: combined, fetchedAt: Date.now() };
+      return combined;
     }
   } catch {
     // fall through to stale cache / fallback
   }
-  return modelCache.ids.length ? modelCache.ids : FALLBACK_MODELS;
+  return modelCache.ids.length ? modelCache.ids : [ROUTER_MODEL];
 }
 
 export default async function handler(req, res) {
@@ -76,20 +83,25 @@ JSON format (all values are plain text strings, NO markdown):
         },
         body: JSON.stringify({
           model,
-          max_tokens: 800,
+          max_tokens: 2000,
           messages: [{ role: 'user', content: prompt }],
         }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
 
       if (!response.ok) {
         const err = await response.json().catch(() => ({}));
         lastError = err.error?.message || `OpenRouter error ${response.status}`;
         if (response.status === 401 || response.status === 402) break; // key/credit problem, other models won't help
-        modelCache.fetchedAt = 0; // model may have gone paid/offline; refresh list next time
+        if (response.status === 404) modelCache.fetchedAt = 0; // model may have gone paid/offline; refresh list next time
         continue;
       }
 
       const data = await response.json();
+      if (data.error) {
+        lastError = data.error.message || `OpenRouter error from ${model}`;
+        continue;
+      }
       const text = data.choices?.[0]?.message?.content || '';
       const match = text.replace(/```json|```/g, '').match(/\{[\s\S]*\}/);
       const memo = match && JSON.parse(match[0]);
