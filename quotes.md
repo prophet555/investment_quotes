@@ -440,3 +440,6 @@
 
 ## Mike Moritz
 -  The apples take longer to ripen than the lemons. Good companies take time to show their true value. Bad ones reveal themselves quickly.
+
+## Warren Buffett
+- I'd be a bum on the street if the markets were efficient.
